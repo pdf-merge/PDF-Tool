@@ -1,0 +1,278 @@
+name: Build VSOCB APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Chọn nhánh VSOCB để build'
+        required: true
+        type: choice
+        default: 'BRICK'
+        options:
+          - BRICK
+          - BHLNK
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout VSOCB (${{ inputs.branch }})
+        uses: actions/checkout@v5
+        with:
+          repository: buihien224/VSOCB
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.ACTION_TOKEN }}
+          path: VSOCB
+
+      - name: Get VSOCB commit hash
+        working-directory: VSOCB
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "VSOCB_COMMIT=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "Building branch ${{ inputs.branch }} at commit $SHORT_SHA"
+
+      - name: Ensure integrated framework is present
+        working-directory: VSOCB
+        run: |
+          if [ ! -d "integrated" ]; then
+            echo "[*] integrated/ not found in branch, cloning pinned framework..."
+            git clone --recurse-submodules https://github.com/rushiranpise/Shizuku-Next.git integrated
+            cd integrated
+            git checkout 6e350d79641fb7f1a838832e8c0db8e4331e7090
+            git submodule update --init --recursive
+            rm -rf .git api/.git
+          else
+            echo "[+] integrated/ already vendored in repo."
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-36' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;3.31.6'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Rust Sensitive Core (libvsocb_guard_rs.a)
+        working-directory: VSOCB/VSOCB/app/src/main/rust/vsocb_guard
+        env:
+          VSOCB_ATTEST_V4_PEPPER: ${{ secrets.VSOCB_ATTEST_V4_PEPPER }}
+        run: |
+          rustup target add aarch64-linux-android
+          cargo build --release --target aarch64-linux-android
+
+      - name: Prepare combined app
+        working-directory: VSOCB
+        env:
+          VSOCB_VERSION_CODE: ${{ github.run_number }}
+          VSOCB_SIGN: '1'
+          VSOCB_ATTEST_V4_PEPPER: ${{ secrets.VSOCB_ATTEST_V4_PEPPER }}
+        run: python3 VSOCB/scripts/prepare-integrated.py integrated
+
+      - name: Configure VSTeam signing
+        working-directory: VSOCB
+        env:
+          KS_V2_B64: ${{ secrets.KEYSTORE_V2_B64 }}
+          KS_V2_PASS: ${{ secrets.KEYSTORE_V2_PASSWORD }}
+          KS_V2_ALIAS: ${{ secrets.KEYSTORE_V2_ALIAS }}
+          KS_V2_ALIAS_PASS: ${{ secrets.KEYSTORE_V2_ALIAS_PASSWORD }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KS_ALIAS_PASS: ${{ secrets.KEYSTORE_ALIAS_PASSWORD }}
+        run: |
+          if [ -n "${KS_V2_B64:-}" ]; then
+            if [ -z "${KS_V2_PASS:-}" ] || [ -z "${KS_V2_ALIAS:-}" ] || [ -z "${KS_V2_ALIAS_PASS:-}" ]; then
+              echo "::error::Missing KEYSTORE_V2_PASSWORD / KEYSTORE_V2_ALIAS / KEYSTORE_V2_ALIAS_PASSWORD secrets."
+              exit 1
+            fi
+            printf '%s' "$KS_V2_B64" | base64 -d > "$RUNNER_TEMP/vsocb_v2.p12"
+            cat > integrated/signing.properties <<EOF
+          KEYSTORE_FILE=$RUNNER_TEMP/vsocb_v2.p12
+          KEYSTORE_PASSWORD=${KS_V2_PASS}
+          KEYSTORE_ALIAS=${KS_V2_ALIAS}
+          KEYSTORE_ALIAS_PASSWORD=${KS_V2_ALIAS_PASS}
+          EOF
+          else
+            if [ -z "${KS_PASS:-}" ] || [ -z "${KS_ALIAS_PASS:-}" ]; then
+              echo "::error::Missing KEYSTORE_PASSWORD / KEYSTORE_ALIAS_PASSWORD GitHub secrets."
+              exit 1
+            fi
+            cat > integrated/signing.properties <<EOF
+          KEYSTORE_FILE=$GITHUB_WORKSPACE/VSOCB/VSOCB/scripts/vstools.jks
+          KEYSTORE_PASSWORD=${KS_PASS}
+          KEYSTORE_ALIAS=${KS_ALIAS:-vsteam}
+          KEYSTORE_ALIAS_PASSWORD=${KS_ALIAS_PASS}
+          EOF
+          fi
+
+      - name: Build integrated VSOCB release APK
+        working-directory: VSOCB/integrated
+        env:
+          VSOCB_ADMIN_KEY: ${{ secrets.VSOCB_ADMIN_KEY }}
+        run: |
+          python3 -c "import cryptography" 2>/dev/null || python3 -m pip install -q cryptography
+          bash gradlew :manager:assembleRelease --stacktrace
+
+      - name: Collect and verify APK
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          OUT="$RUNNER_TEMP/vsocb-build"
+          mkdir -p "$OUT"
+          cp VSOCB/integrated/manager/build/outputs/apk/release/*.apk "$OUT/VSOCB-raw.apk"
+          BADGING="$("$BT/aapt" dump badging "$OUT/VSOCB-raw.apk")"
+          PKG_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          VER="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")"
+          echo "[+] Built APK package='$PKG_NAME' versionName='$VER'"
+          if [ "$PKG_NAME" != "com.bhlnk.ocb001" ]; then
+            echo "ERROR: expected APK package name 'com.bhlnk.ocb001', got '$PKG_NAME'" >&2
+            exit 1
+          fi
+          XMLTREE="$("$BT/aapt" dump xmltree "$OUT/VSOCB-raw.apk" AndroidManifest.xml)"
+          for FORBIDDEN in \
+            "BIND_ACCESSIBILITY_SERVICE" \
+            "AdbPairingAccessibilityService" \
+            "HidingWatchService" \
+            "REQUEST_INSTALL_PACKAGES" \
+            "REQUEST_DELETE_PACKAGES" \
+            "PACKAGE_USAGE_STATS" \
+            "moe.shizuku.privileged.api" \
+            "moe.shizuku.manager.permission" \
+            "moe.shizuku.client.V3_SUPPORT" \
+            "rikka.shizuku.intent" \
+            "com.bhlnk.ocb001.shizuku"; do
+            if printf '%s\n' "$XMLTREE" | grep -Fq "$FORBIDDEN"; then
+              echo "ERROR: Release APK AndroidManifest.xml still contains forbidden scanner signature: $FORBIDDEN" >&2
+              exit 1
+            fi
+          done
+          echo "[+] Verified hardened AndroidManifest.xml: zero Accessibility/Installer/Hiding/Shizuku manifest signatures"
+          FINAL_NAME="VSOCB-${VER}-${{ inputs.branch }}-${VSOCB_COMMIT}-r${{ github.run_number }}-release"
+          echo "VSOCB_VERSION_NAME=$VER" >> "$GITHUB_ENV"
+          echo "VSOCB_FINAL_NAME=$FINAL_NAME" >> "$GITHUB_ENV"
+          cp "$OUT/VSOCB-raw.apk" "$OUT/${FINAL_NAME}.apk"
+          if grep -q "PLAINTEXT_ALLOWLIST" VSOCB/VSOCB/scripts/encrypt_asset.py 2>/dev/null; then
+            python3 - "$OUT/${FINAL_NAME}.apk" "VSOCB/VSOCB/app/src/main/assets/payload_manifest.json" <<'PYEOF'
+          import json, os, sys, zipfile
+          allow = {
+              "rish",
+              "vsocb_rish.dex",
+              "vsocb_stub.dex",
+              "otacerts.zip",
+              "contributors.json",
+          }
+          leaks = []
+          enc_assets = set()
+          manifest_payloads = None
+          has_enc_manifest = False
+          src_manifest_path = sys.argv[2] if len(sys.argv) > 2 else ""
+          if src_manifest_path and os.path.isfile(src_manifest_path):
+              with open(src_manifest_path, "r", encoding="utf-8") as mf:
+                  src_doc = json.load(mf)
+              src_payloads = src_doc.get("payloads") if isinstance(src_doc, dict) else None
+              if isinstance(src_payloads, dict):
+                  manifest_payloads = set(src_payloads.keys())
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              for info in zf.infolist():
+                  if info.filename == "lib/arm64-v8a/libvsocb_guard.so":
+                      so_raw = zf.read(info.filename)
+                      if b"Java_com_bhlnk_ocb_" in so_raw:
+                          leaks.append("libvsocb_guard.so leaks Java_com_bhlnk_ocb_* JNI symbols")
+                  if not info.filename.startswith("assets/") or info.is_dir():
+                      continue
+                  base = info.filename.split("/")[-1]
+                  raw = zf.read(info.filename)
+                  head = raw[:10]
+                  if base == "ota_key.enc":
+                      leaks.append("assets/ota_key.enc must not be bundled in Hollow-Shell APK")
+                      continue
+                  if base in allow:
+                      continue
+                  if head[:8] != b"VSOCBENC":
+                      leaks.append(f"{info.filename} (magic={head[:4]!r})")
+                  else:
+                      if base == "payload_manifest.json":
+                          has_enc_manifest = True
+                      else:
+                          enc_assets.add(info.filename)
+          if manifest_payloads is not None and not has_enc_manifest:
+              leaks.append("assets/payload_manifest.json (expected VSOCBENC-encrypted manifest)")
+          if leaks:
+              print("ERROR: plaintext/invalid sensitive assets in Release APK:", file=sys.stderr)
+              for item in leaks[:20]:
+                  print("  -", item, file=sys.stderr)
+              sys.exit(1)
+          if manifest_payloads is not None:
+              if len(manifest_payloads) < 10:
+                  print(f"ERROR: slim APK payload_manifest.json has too few entries ({len(manifest_payloads)})", file=sys.stderr)
+                  sys.exit(1)
+              stale_bundled = sorted(enc_assets & manifest_payloads)
+              if stale_bundled:
+                  print(f"ERROR: slim APK still bundles {len(stale_bundled)} server-hosted payloads:", file=sys.stderr)
+                  for item in stale_bundled[:20]:
+                      print("  -", item, file=sys.stderr)
+                  sys.exit(1)
+              print(
+                  f"[+] Verified Hollow-Shell slim APK: VSOCBENC payload_manifest.json ({len(manifest_payloads)} server payloads), "
+                  f"{len(enc_assets)} bundled VSOCBENC assets (0 plaintext leaks, 0 stale bundled payloads)"
+              )
+          else:
+              if len(enc_assets) < 10:
+                  print(f"ERROR: unexpectedly few encrypted assets ({len(enc_assets)}) in Release APK", file=sys.stderr)
+                  sys.exit(1)
+              print(f"[+] Verified APK asset encryption: {len(enc_assets)} sensitive assets encrypted with VSOCBENC (0 plaintext leaks)")
+          PYEOF
+          fi
+
+      - name: Register signed APK release on server (DEX + signer pin)
+        working-directory: VSOCB
+        env:
+          VSOCB_ADMIN_KEY: ${{ secrets.VSOCB_ADMIN_KEY }}
+        run: |
+          set -euo pipefail
+          if [ ! -f VSOCB/scripts/register-release.py ]; then
+            echo "register-release.py not present on branch; skipping."
+            exit 0
+          fi
+          python3 VSOCB/scripts/register-release.py \
+            "$RUNNER_TEMP/vsocb-build/${VSOCB_FINAL_NAME}.apk" \
+            --version-name "${VSOCB_VERSION_NAME}" \
+            --version-code "${VSOCB_APP_VERSION_CODE:-${{ github.run_number }}}" \
+            --commit-sha "${VSOCB_COMMIT}" \
+            --workflow-run "${{ github.run_id }}" \
+            --out "$RUNNER_TEMP/vsocb-build/release-manifest.json" \
+            --pin-dex \
+            --pin-so
+
+      - name: Send APK to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -uo pipefail
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets missing; skipping."
+            exit 0
+          fi
+          APK_FILE="$RUNNER_TEMP/vsocb-build/${VSOCB_FINAL_NAME}.apk"
+          ZIP_FILE="$RUNNER_TEMP/vsocb-build/${VSOCB_FINAL_NAME}.zip"
+          zip -9 -q -j "$ZIP_FILE" "$APK_FILE"
+          curl --fail --silent --show-error --http1.1 --max-time 600 \
+            -H "Expect:" \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "document=@${ZIP_FILE}" \
+            -F "caption=Build xong: ${VSOCB_FINAL_NAME}" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument"

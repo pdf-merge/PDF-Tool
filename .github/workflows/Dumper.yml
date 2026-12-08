@@ -1,0 +1,290 @@
+name: OTA Dump
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: 'Source: URL or Cloud Drive?'
+        required: true
+        type: choice
+        default: 'url'
+        options:
+          - url
+          - mirror
+          - gdrive
+      file_path:
+        description: 'URL (if source=url) or Filename (if source=drive)'
+        required: true
+      SOURCE_REMOTE:
+        description: 'Rclone remote for mirror/stock source'
+        required: false
+        type: choice
+        options:
+          - gdrive1
+          - gdrive3
+          - 1drive
+        default: 'gdrive1'
+      UPLOAD_REMOTE:
+        description: 'Rclone remote for upload'
+        required: false
+        type: choice
+        options:
+          - gdrive3
+          - gdrive1
+          - 1drive
+        default: 'gdrive3'
+      UPLOAD_TARGETS:
+        description: 'Select which directories to upload.'
+        required: true
+        type: choice
+        options:
+          - apk_only
+          - extracted
+          - output
+          - both
+          - AI_APK_only
+        default: 'apk_only'
+
+env:
+  TZ: Asia/Ho_Chi_Minh
+
+jobs:
+  dump:
+    # Keep a stable runner image; ubuntu-latest is migrating to Ubuntu 26.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 720
+    steps:
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@master
+        with:
+          # setup-python extracts into /home/runner/work/_temp on the root
+          # filesystem, so reserve enough root capacity for tools and logs.
+          root-reserve-mb: 4096
+          temp-reserve-mb: 1024
+          swap-size-mb: 1024
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: 'proplayer1131/new-dump'
+          token: ${{ secrets.ACTION_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 uuid-dev liblz4-tool jq
+          pip install poetry
+          sed -i 's/README.md/readme.md/g' pyproject.toml
+          poetry install
+
+      - name: Configure rclone
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          echo "${{ secrets.RCLONE_CONFIG_BASE64_3 }}" | base64 --decode > ~/.config/rclone/rclone.conf
+          echo "Rclone configured."
+
+      - name: Erofs-utils setup
+        run: |
+          aria2c -x16 -s16 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.6.tar.gz
+          tar -xzf erofs-utils-1.6.tar.gz
+          cd erofs-utils-1.6/
+          ./autogen.sh
+          ./configure
+          make
+          sudo make install
+
+      - name: Get ROM File
+        env:
+          SOURCE_REMOTE: ${{ inputs.SOURCE_REMOTE }}
+        run: |
+          SOURCE_TYPE="${{ github.event.inputs.source_type }}"
+          FILE_PATH="${{ github.event.inputs.file_path }}"
+
+          RCLONE_OPTS="-P --stats 10s --multi-thread-streams=16"
+
+          if [[ "$SOURCE_TYPE" == "url" ]]; then
+            echo "Downloading from URL: $FILE_PATH"
+            aria2c -x16 -s16 -j5 --file-allocation=none --summary-interval=10 -o rom.zip "$FILE_PATH"
+
+          elif [[ "$SOURCE_TYPE" == "mirror" ]]; then
+            echo "Copying from ${SOURCE_REMOTE}:Mirror/$FILE_PATH"
+            rclone copyto "${SOURCE_REMOTE}:Mirror/$FILE_PATH" ./rom.zip $RCLONE_OPTS --drive-chunk-size=256M
+
+          elif [[ "$SOURCE_TYPE" == "gdrive" ]]; then
+            echo "Copying from ${SOURCE_REMOTE}:VS_Stock/$FILE_PATH"
+            rclone copyto "${SOURCE_REMOTE}:VS_Stock/$FILE_PATH" ./rom.zip $RCLONE_OPTS --drive-chunk-size=256M
+          
+          else
+            echo "::error::Invalid source_type selected."
+            exit 1
+          fi
+          
+          if [ ! -f rom.zip ]; then
+            echo "::error::rom.zip was not created. Check source and path."
+            exit 1
+          fi
+          echo "File rom.zip is ready."
+
+      - name: Extract Info & Rename ROM
+        id: rom_info
+        run: |
+          chmod +x $GITHUB_WORKSPACE/scripts/get_rom_info.sh
+          $GITHUB_WORKSPACE/scripts/get_rom_info.sh rom.zip
+
+      - name: Process File
+        id: process_step
+        run: |
+          chmod +x $GITHUB_WORKSPACE/scripts/dump_and_extract.sh
+          if [ -z "${{ steps.rom_info.outputs.new_filename }}" ]; then
+            echo "::error::new_filename không được tạo. Dừng quy trình."
+            exit 1
+          fi
+          $GITHUB_WORKSPACE/scripts/dump_and_extract.sh "${{ steps.rom_info.outputs.new_filename }}"
+
+      - name: Set Upload Folder Name
+        id: set_folder
+        run: |
+          FULL_FILENAME="${{ steps.rom_info.outputs.new_filename }}"
+          
+          if [ -z "$FULL_FILENAME" ]; then
+            echo "::error::Tên file đầy đủ bị trống. Dừng lại."
+            exit 1
+          fi
+
+          FOLDER_NAME="${FULL_FILENAME%.zip}"
+
+          echo "UPLOAD_FOLDER_NAME=$FOLDER_NAME" >> $GITHUB_ENV
+          echo "✅ Final Upload Folder Name: $FOLDER_NAME"
+      
+      - name: Dump Selected Files to AI Folder
+        if: github.event.inputs.UPLOAD_TARGETS == 'AI_APK_only'
+        env:
+          UPLOAD_REMOTE: ${{ inputs.UPLOAD_REMOTE }}
+        run: |
+          STAGING="ai_dump"
+          SRC="extracted"
+          mkdir -p "$STAGING/launcher/ID" "$STAGING/launcher/RU"
+
+          copy_file() {
+            local src="$SRC/$1"
+            local dst="$STAGING/$2"
+            if [ -f "$src" ]; then
+              cp "$src" "$dst"
+              echo "✅ $2"
+            else
+              echo "⚠️  Not found: $1"
+            fi
+          }
+
+          copy_file "my_product/priv-app/AICallAssistant/AICallAssistant.apk"                    "AICallAssistant.apk"
+          copy_file "product/app/AIMagicStudio/AIMagicStudio.apk"                                "AIMagicStudio.apk"
+          copy_file "my_stock/app/AIUnit/AIUnit.apk"                                              "AIUnit.apk"
+          copy_file "my_stock/app/ColorAccessibilityAssistant/ColorAccessibilityAssistant.apk"   "ColorAccessibilityAssistant.apk"
+          copy_file "my_stock/app/AIWriter/AIWriter.apk"                                          "AIWriter.apk"
+          copy_file "system_ext/app/Athena/Athena.apk"                                            "Athena.apk"
+          copy_file "my_stock/priv-app/ColorfulEngine/ColorfulEngine.apk"                         "ColorfulEngine.apk"
+          copy_file "my_stock/priv-app/ContentPortal/ContentPortal.apk"                           "ContentPortal.apk"
+          copy_file "product/app/GlobalSearch/GlobalSearch.apk"                                   "GlobalSearch.apk"
+          copy_file "product/overlay/GmsConfigOverlayCommon.apk"                                  "GmsConfigOverlayCommon.apk"
+          copy_file "my_stock/app/AIMemory/AIMemory.apk"                                          "AIMemory.apk"
+          copy_file "my_stock/del-app/NewSoundRecorder/NewSoundRecorder.apk"                      "NewSoundRecorder.apk"
+          copy_file "my_stock/priv-app/NumberRecognition/NumberRecognition.apk"                   "NumberRecognition.apk"
+          copy_file "my_stock/del-app/OplusDocumentsReader/OplusDocumentsReader.apk"              "OplusDocumentsReader.apk"
+          copy_file "my_stock/priv-app/OplusGames/OplusGames.apk"                                 "OplusGames.apk"
+          copy_file "my_stock/priv-app/OplusScreenRecorder/OplusScreenRecorder.apk"               "OplusScreenRecorder.apk"
+          copy_file "my_stock/del-app/OppoNote2/OppoNote2.apk"                                    "OppoNote2.apk"
+          copy_file "my_stock/del-app/OppoWeather2/OppoWeather2.apk"                              "OppoWeather2.apk"
+          copy_file "system_ext/priv-app/OppoPackageInstaller/OppoPackageInstaller.apk"           "OppoPackageInstaller.apk"
+          copy_file "my_stock/priv-app/SceneService/SceneService.apk"                             "SceneService.apk"
+          copy_file "my_stock/app/ColorDirectService/ColorDirectService.apk"                      "ColorDirectService.apk"
+          copy_file "my_stock/app/AssistantScreen/AssistantScreen.apk"                            "AssistantScreen.apk"
+          copy_file "my_stock/app/SmartEngine/SmartEngine.apk"                                    "SmartEngine.apk"
+          copy_file "my_stock/app/SmartSideBar/SmartSideBar.apk"                                  "SmartSideBar.apk"
+          copy_file "my_stock/priv-app/UMS/UMS.apk"                                               "UMS.apk"
+          copy_file "system_ext/priv-app/OplusLauncher/OplusLauncher.apk"                         "OplusLauncher.apk"
+          copy_file "my_stock/del-app/OppoTranslation/OppoTranslation.apk"                        "OppoTranslation.apk"
+          copy_file "my_stock/priv-app/Wallpapers/Wallpapers.apk"                                 "Wallpapers.apk"
+          copy_file "my_stock/app/OppoWeatherService/OppoWeatherService.apk"                      "OppoWeatherService.apk"
+          copy_file "my_stock/priv-app/dmp/dmp.apk"                                               "dmp.apk"
+
+
+          echo ""
+          echo "📦 Staged $(find $STAGING -type f | wc -l) files."
+
+          AI_DEST="${UPLOAD_REMOTE}:OTA_DUMPS/${UPLOAD_FOLDER_NAME}/AI"
+          echo "Uploading to: ${AI_DEST}"
+          rclone copy "$STAGING" "${AI_DEST}" \
+            --transfers=16 \
+            --checkers=32 \
+            --log-level NOTICE \
+            --stats-one-line \
+            --stats 30s
+
+          FILE_COUNT=$(rclone lsf --max-depth 3 "${AI_DEST}" | wc -l)
+          if [ "$FILE_COUNT" -gt 0 ]; then
+            echo "✅ AI dump upload confirmed ($FILE_COUNT files)."
+            AI_LINK=$(rclone link "${AI_DEST}" 2>/dev/null || echo "Không thể tạo link.")
+            echo "::add-mask::${AI_LINK}"
+            echo "BOT_OUTPUT::AI Dump Link=${AI_LINK}"
+          else
+            echo "❌ AI dump upload verification failed."
+          fi
+
+      - name: Upload Dumps and Generate Link
+        if: github.event.inputs.UPLOAD_TARGETS != 'AI_APK_only'
+        env:
+          RCLONE_DEST: "${{ inputs.UPLOAD_REMOTE }}:OTA_DUMPS"
+        run: |
+          TARGET="${{ github.event.inputs.UPLOAD_TARGETS }}"
+
+          INCLUDE_FLAGS=""
+          if [[ "$TARGET" == "apk_only" ]]; then
+            echo "Upload target: apk_only. Deleting non-apk files..."
+            find extracted output -type f ! -name "*.apk" -delete
+            INCLUDE_FLAGS="--include /output/** --include /extracted/**"
+          elif [[ "$TARGET" == "extracted" ]]; then
+            INCLUDE_FLAGS="--include /extracted/**"
+          elif [[ "$TARGET" == "output" ]]; then
+            INCLUDE_FLAGS="--include /output/**"
+          elif [[ "$TARGET" == "both" ]]; then
+            INCLUDE_FLAGS="--include /output/** --include /extracted/**"
+          fi
+          
+          echo "Preparing to upload to ${RCLONE_DEST}/${UPLOAD_FOLDER_NAME}"
+          rclone copy . "${RCLONE_DEST}/${UPLOAD_FOLDER_NAME}" \
+              $INCLUDE_FLAGS \
+              --transfers=16 \
+              --checkers=32 \
+              --log-level NOTICE \
+              --stats-one-line \
+              --stats 30s
+          
+          FULL_REMOTE_PATH="${RCLONE_DEST}/${UPLOAD_FOLDER_NAME}"
+          echo "Verifying upload at: ${FULL_REMOTE_PATH}"
+          FILE_COUNT=$(rclone lsf --max-depth 2 "${FULL_REMOTE_PATH}" | wc -l)
+          
+          if [ "$FILE_COUNT" -gt 0 ]; then
+            echo "✅ Upload confirmed."
+            UPLOAD_SIZE=$(rclone size --json --copy-links "${FULL_REMOTE_PATH}" | jq -r '.bytes' | awk '{ sum=$1 ; hum[1024**3]="GB";hum[1024**2]="MB";hum[1024]="KB"; for (x=1024**3; x>=1024; x/=1024){ if (sum>=x) { printf "%.2f %s\n",sum/x,hum[x];break } }}')
+            UPLOAD_LINK=$(rclone link "${FULL_REMOTE_PATH}")
+            if [ -z "${UPLOAD_LINK}" ]; then UPLOAD_LINK="Không thể tạo link."; fi
+          else
+            echo "❌ Error: Upload verification failed."
+            UPLOAD_SIZE="N/A"
+            UPLOAD_LINK="Tải lên thất bại."
+          fi
+          
+          echo "::add-mask::${UPLOAD_LINK}"
+          echo "BOT_OUTPUT::Tên thư mục=${UPLOAD_FOLDER_NAME}"
+          echo "BOT_OUTPUT::Kích thước=${UPLOAD_SIZE:-N/A}"
+          echo "BOT_OUTPUT::Link Tải=${UPLOAD_LINK}"
+
