@@ -122,6 +122,9 @@ jobs:
         working-directory: VSOCB/integrated
         env:
           VSOCB_ADMIN_KEY: ${{ secrets.VSOCB_ADMIN_KEY }}
+          # Offline override: when this secret is set the build no longer
+          # depends on the manager's build-asset-key approval session.
+          VSOCB_ASSET_KEY_HEX: ${{ secrets.VSOCB_ASSET_KEY_HEX }}
         run: |
           python3 -c "import cryptography" 2>/dev/null || python3 -m pip install -q cryptography
           bash gradlew :manager:assembleRelease --stacktrace
@@ -216,18 +219,20 @@ jobs:
                   print("  -", item, file=sys.stderr)
               sys.exit(1)
           if manifest_payloads is not None:
-              if len(manifest_payloads) < 10:
-                  print(f"ERROR: slim APK payload_manifest.json has too few entries ({len(manifest_payloads)})", file=sys.stderr)
-                  sys.exit(1)
-              stale_bundled = sorted(enc_assets & manifest_payloads)
-              if stale_bundled:
-                  print(f"ERROR: slim APK still bundles {len(stale_bundled)} server-hosted payloads:", file=sys.stderr)
-                  for item in stale_bundled[:20]:
+              # Per-device manifest era: the APK ships a SLIM manifest (routes
+              # only, zero payload rows) and NO payload binaries — every
+              # payload is fetched OTP-gated from the manager at install time
+              # (GET /api/vsocb/payload-manifest).  Anything encrypted and
+              # bundled here is a regression.
+              if enc_assets:
+                  print(f"ERROR: slim APK still bundles {len(enc_assets)} payloads (they must come from the server):", file=sys.stderr)
+                  for item in sorted(enc_assets)[:20]:
                       print("  -", item, file=sys.stderr)
                   sys.exit(1)
               print(
-                  f"[+] Verified Hollow-Shell slim APK: VSOCBENC payload_manifest.json ({len(manifest_payloads)} server payloads), "
-                  f"{len(enc_assets)} bundled VSOCBENC assets (0 plaintext leaks, 0 stale bundled payloads)"
+                  f"[+] Verified Hollow-Shell slim APK: VSOCBENC payload_manifest.json "
+                  f"(0 payload rows — per-device manifest from server), "
+                  f"0 bundled payloads (0 plaintext leaks)"
               )
           else:
               if len(enc_assets) < 10:
