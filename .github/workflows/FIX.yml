@@ -178,7 +178,7 @@ jobs:
 
           text = text.replace(
               '''  ZIP_PASSWORD="BrickOK${archive_build_date}"\n  export ZIP_PASSWORD\n  echo "::add-mask::${ZIP_PASSWORD}"\n  echo "Archive password configured"\n''',
-              '''  if [ "$fast_mode" = "true" ]; then\n    ZIP_PASSWORD=""\n    echo "Fast mode enabled: archive password disabled"\n  else\n    ZIP_PASSWORD="BrickOK${archive_build_date}"\n    echo "::add-mask::${ZIP_PASSWORD}"\n    echo "Archive password configured"\n  fi\n  export ZIP_PASSWORD\n''',
+              '''  if [ "$fast_mode" = "true" ]; then\n    ZIP_PASSWORD=""\n    echo "Fast mode enabled: archive password disabled"\n  else\n    ZIP_PASSWORD="${OTA_ZIP_PASS_PREFIX:-BrickOK}${archive_build_date}"\n    echo "::add-mask::${ZIP_PASSWORD}"\n    echo "Archive password configured"\n  fi\n  export ZIP_PASSWORD\n''',
               1,
           )
 
@@ -357,6 +357,7 @@ jobs:
           FAST_MODE: ${{ github.event.inputs.FAST_MODE }}
           FAST_7Z_LEVEL: ${{ github.event.inputs.FAST_MODE == 'true' && '1' || '9' }}
           FAST_7Z_DICTIONARY_SIZE: ${{ github.event.inputs.FAST_MODE == 'true' && '32m' || '256m' }}
+          OTA_ZIP_PASS_PREFIX: ${{ secrets.OTA_ZIP_PASS_PREFIX }}
         run: bash dump/scripts/ota_build_ci.sh repack
 
       - name: Set Upload Destination
