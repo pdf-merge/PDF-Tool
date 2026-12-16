@@ -47,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq lz4 zstd
-          pip install -q requests httpx protobuf zstandard lz4
+          pip install -q requests httpx protobuf zstd zstandard lz4 bsdiff4 enlighten brotli
 
       - name: Download runner bundle & extract kallsyms (shard ${{ matrix.shard }})
         env:
