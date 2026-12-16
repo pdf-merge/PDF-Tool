@@ -29,5 +29,5 @@ jobs:
           KERNEL_ARB_CALLBACK_SECRET: ${{ secrets.KERNEL_ARB_CALLBACK_SECRET }}
           JOB_ID: ${{ inputs.job_id }}
         run: |
-          curl -fsSL -H "X-Kernel-Arb-Token: $KERNEL_ARB_CALLBACK_SECRET"             "$KERNEL_ARB_BASE_URL/api/kernel-arb/tool" -o /tmp/checker.py
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -H "X-Kernel-Arb-Token: $KERNEL_ARB_CALLBACK_SECRET"             "$KERNEL_ARB_BASE_URL/api/kernel-arb/tool" -o /tmp/checker.py
           python3 /tmp/checker.py single             --job-id "$JOB_ID"             --batch-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/batch/$JOB_ID"             --callback-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/callback"
