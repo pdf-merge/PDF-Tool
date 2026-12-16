@@ -7,14 +7,35 @@ on:
         description: "Bulk Job ID"
         required: true
       concurrency:
-        description: "Parallel workers (1-16)"
+        description: "Parallel workers per runner (1-32)"
         required: false
-        default: "8"
+        default: "16"
+      shards:
+        description: "Parallel runners (1-10)"
+        required: false
+        default: "1"
 
 jobs:
-  crawl-bulk:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.mk.outputs.matrix }}
+      shards: ${{ steps.mk.outputs.shards }}
+    steps:
+      - id: mk
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          python3 -c "import json, os; n = max(1, min(int(os.environ.get('SHARDS') or 1), 10)); print('shards=' + str(n)); print('matrix=' + json.dumps(list(range(n))))" >> "$GITHUB_OUTPUT"
+
+  crawl-bulk:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -27,12 +48,14 @@ jobs:
           sudo apt-get install -y -qq lz4 zstd
           pip install -q requests zstandard lz4
 
-      - name: Run bulk crawl
+      - name: Run bulk crawl (shard ${{ matrix.shard }})
         env:
           KERNEL_ARB_BASE_URL: ${{ secrets.KERNEL_ARB_BASE_URL }}
           KERNEL_ARB_CALLBACK_SECRET: ${{ secrets.KERNEL_ARB_CALLBACK_SECRET }}
           JOB_ID: ${{ inputs.job_id }}
           CONCURRENCY: ${{ inputs.concurrency }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
         run: |
           curl -fsSL -H "X-Kernel-Arb-Token: $KERNEL_ARB_CALLBACK_SECRET"             "$KERNEL_ARB_BASE_URL/api/kernel-arb/tool" -o /tmp/checker.py
-          python3 /tmp/checker.py bulk             --job-id "$JOB_ID"             --batch-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/batch/$JOB_ID"             --callback-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/callback"             --concurrency "$CONCURRENCY"
+          python3 /tmp/checker.py bulk             --job-id "$JOB_ID"             --batch-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/batch/$JOB_ID"             --callback-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/callback"             --concurrency "$CONCURRENCY"             --shard "$SHARD"             --shards "$SHARDS"
