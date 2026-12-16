@@ -1,0 +1,63 @@
+name: VSOCB Kallsyms Multi-Build (Bulk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Bulk Kallsyms Job ID"
+        required: true
+        type: string
+      shards:
+        description: "Parallel runners (1-10)"
+        required: false
+        default: "4"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.mk.outputs.matrix }}
+      shards: ${{ steps.mk.outputs.shards }}
+    steps:
+      - id: mk
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          python3 -c "import json, os; n = max(1, min(int(os.environ.get('SHARDS') or 4), 10)); print('shards=' + str(n)); print('matrix=' + json.dumps(list(range(n))))" >> "$GITHUB_OUTPUT"
+
+  extract-kallsyms:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 zstd
+          pip install -q requests httpx protobuf zstandard lz4
+
+      - name: Download runner bundle & extract kallsyms (shard ${{ matrix.shard }})
+        env:
+          BASE_URL: ${{ secrets.KERNEL_ARB_BASE_URL }}
+          TOKEN: ${{ secrets.KERNEL_ARB_CALLBACK_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+        run: |
+          mkdir -p /tmp/ks_work && cd /tmp/ks_work
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors             -H "X-Kernel-Arb-Token: $TOKEN"             "$BASE_URL/api/vsocb/admin/profiles/bulk-bundle.tar.gz" -o bundle.tar.gz
+          tar -xzf bundle.tar.gz
+          python3 bulk_runner.py             --job-id "$JOB_ID"             --base-url "$BASE_URL"             --token "$TOKEN"             --shard "$SHARD"             --shards "$SHARDS"
