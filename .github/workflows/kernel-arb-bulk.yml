@@ -1,0 +1,38 @@
+name: Kernel & ARB Crawl (Bulk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Bulk Job ID"
+        required: true
+      concurrency:
+        description: "Parallel workers (1-16)"
+        required: false
+        default: "8"
+
+jobs:
+  crawl-bulk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 zstd
+          pip install -q requests zstandard lz4
+
+      - name: Run bulk crawl
+        env:
+          KERNEL_ARB_BASE_URL: ${{ secrets.KERNEL_ARB_BASE_URL }}
+          KERNEL_ARB_CALLBACK_SECRET: ${{ secrets.KERNEL_ARB_CALLBACK_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+        run: |
+          curl -fsSL -H "X-Kernel-Arb-Token: $KERNEL_ARB_CALLBACK_SECRET"             "$KERNEL_ARB_BASE_URL/api/kernel-arb/tool" -o /tmp/checker.py
+          python3 /tmp/checker.py bulk             --job-id "$JOB_ID"             --batch-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/batch/$JOB_ID"             --callback-url "$KERNEL_ARB_BASE_URL/api/kernel-arb/callback"             --concurrency "$CONCURRENCY"

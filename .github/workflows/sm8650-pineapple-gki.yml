@@ -1,0 +1,177 @@
+name: SM8650 Pineapple GKI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/sm8650-pineapple-gki.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sm8650-pineapple-gki-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      OPAIRSHARE_SM8650_BUILD_ROOT: /mnt/opairshare-sm8650
+      OPAIRSHARE_SM8650_SOURCE_BRANCH: oneplus/sm8650_b_16.0.0_ace_5
+      KLEAF_MAKE_JOBS: 2
+      PKG110_STOCK_WLAN_VERMAGIC: 6.1.157-android14-11-o-g5c845492d444 SMP preempt mod_unload modversions aarch64
+      PKG110_STOCK_WLAN_SHA256: 5a38444ca2bbcaddc2cdcef22e735213077c4c41138a65e6a27d67eb503b5576
+
+    steps:
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c # v10
+        with:
+          build-mount-path: /mnt/opairshare-sm8650
+          root-reserve-mb: 512
+          swap-size-mb: 1024
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+
+      # The public runner uses the vendored harness so no private-repo token is required.
+      - name: Checkout vendored OPAirDrop build harness
+        uses: actions/checkout@v4
+        with:
+          path: OPairDrop
+
+      - name: Show runner resources
+        run: |
+          df -h
+          free -h
+
+      - name: Sync official OnePlus SM8650 source
+        working-directory: OPairDrop
+        run: bash tools/kernel/sm8650-sync-source.sh
+
+      - name: Build Pineapple GKI baseline
+        working-directory: OPairDrop
+        run: bash tools/kernel/sm8650-build-baseline.sh
+
+      # The baseline build above does not produce the Qualcomm WLAN/CNSS stack.
+      # Build qca_cld3_kiwi_v2.ko explicitly, then fail if it is absent.
+      - name: Build Pineapple WLAN baseline (kiwi-v2)
+        working-directory: OPairDrop
+        run: bash tools/kernel/sm8650-build-wlan.sh
+
+      - name: Verify WLAN baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          WLAN="$OPAIRSHARE_SM8650_BUILD_ROOT/baseline-wlan/qca_cld3_kiwi_v2.ko"
+          test -s "$WLAN" || {
+            echo "::error::qca_cld3_kiwi_v2.ko was not produced"
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          if command -v modinfo >/dev/null 2>&1; then
+            modinfo "$WLAN" | tee "$GITHUB_WORKSPACE/artifacts/wlan-modinfo.txt"
+          else
+            strings "$WLAN" | grep -E '^(name|vermagic|depends|srcversion)=' \
+              | tee "$GITHUB_WORKSPACE/artifacts/wlan-modinfo.txt"
+          fi
+          ACTUAL_VERMAGIC="$(modinfo -F vermagic "$WLAN" 2>/dev/null || true)"
+          if [ -z "$ACTUAL_VERMAGIC" ]; then
+            ACTUAL_VERMAGIC="$(strings "$WLAN" | sed -n 's/^vermagic=//p' | head -n 1)"
+          fi
+          {
+            echo "device=PKG110"
+            echo "firmware=PKG110_17.0.0.105(CN01)"
+            echo "stock_module=qca_cld3_kiwi_v2.ko"
+            echo "stock_sha256=$PKG110_STOCK_WLAN_SHA256"
+            echo "expected_vermagic=$PKG110_STOCK_WLAN_VERMAGIC"
+            echo "actual_vermagic=$ACTUAL_VERMAGIC"
+          } | tee "$GITHUB_WORKSPACE/artifacts/pkg110-abi-report.txt"
+          if [ "$ACTUAL_VERMAGIC" = "$PKG110_STOCK_WLAN_VERMAGIC" ]; then
+            touch "$GITHUB_WORKSPACE/artifacts/pkg110-abi-compatible"
+            echo "::notice::WLAN vermagic matches PKG110 stock"
+          else
+            touch "$GITHUB_WORKSPACE/artifacts/pkg110-abi-mismatch"
+            echo "::warning::WLAN vermagic does not match PKG110 stock; artifact is audit-only and must not be flashed"
+          fi
+          sha256sum "$WLAN" > "$GITHUB_WORKSPACE/artifacts/wlan-sha256.txt"
+
+      - name: Package kernel distribution
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="$OPAIRSHARE_SM8650_BUILD_ROOT/opairshare/kernel_platform/out/msm-kernel-pineapple-gki/dist"
+          WLAN="$OPAIRSHARE_SM8650_BUILD_ROOT/baseline-wlan/qca_cld3_kiwi_v2.ko"
+          test -s "$DIST/Image"
+          test -s "$WLAN" || {
+            echo "::error::WLAN module missing; refusing to publish a kernel-only baseline"
+            exit 1
+          }
+          # Keep the module next to the kernel dist so the tarball carries both.
+          cp "$WLAN" "$DIST/qca_cld3_kiwi_v2.ko"
+          test -s "$DIST/qca_cld3_kiwi_v2.ko"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          tar -C "$DIST" -czf "$GITHUB_WORKSPACE/artifacts/pineapple-gki-dist.tar.gz" .
+          tar -tzf "$GITHUB_WORKSPACE/artifacts/pineapple-gki-dist.tar.gz" \
+            | grep -q 'qca_cld3_kiwi_v2\.ko'
+          cp "$OPAIRSHARE_SM8650_BUILD_ROOT/logs/source-lock.xml" "$GITHUB_WORKSPACE/artifacts/"
+          cp "$DIST/Module.symvers" "$GITHUB_WORKSPACE/artifacts/kernel-Module.symvers"
+          (cd "$GITHUB_WORKSPACE/artifacts" && \
+            sha256sum * | grep -v ' SHA256SUMS$' > SHA256SUMS)
+
+      - name: Upload Pineapple GKI artifact
+        if: always() && hashFiles('artifacts/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8650-pineapple-gki-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Optional compile smoke test for the AWDL port scaffold. It runs after
+      # the stock artifact is uploaded, does not block the baseline, and is
+      # skipped until port/ is copied to tools/kernel/ace5-port/.
+      - name: Apply port scaffold and build WLAN feature-OFF
+        id: overlay
+        if: success() && hashFiles('OPairDrop/tools/kernel/ace5-port/apply.sh') != ''
+        continue-on-error: true
+        shell: bash
+        working-directory: OPairDrop
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/overlays"
+          bash tools/kernel/sm8650-build-wlan-overlay.sh 2>&1 \
+            | tee "$GITHUB_WORKSPACE/overlay-build.log"
+          WLAN="$OPAIRSHARE_SM8650_BUILD_ROOT/overlay-wlan-feature-off/qca_cld3_kiwi_v2.ko"
+          cp "$WLAN" "$GITHUB_WORKSPACE/overlays/"
+          (modinfo "$WLAN" 2>/dev/null || strings "$WLAN" | grep -E '^(name|vermagic|depends|srcversion)=') \
+            > "$GITHUB_WORKSPACE/overlays/overlay-modinfo.txt"
+
+      - name: Note skipped overlay build
+        if: success() && hashFiles('OPairDrop/tools/kernel/ace5-port/apply.sh') == ''
+        run: |
+          echo "::notice::Overlay build skipped; copy port/ to tools/kernel/ace5-port/ to enable it."
+
+      - name: Upload overlay build log
+        if: always() && hashFiles('overlay-build.log') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8650-overlay-feature-off-${{ github.run_number }}
+          path: |
+            overlay-build.log
+            overlays/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce PKG110 stock WLAN ABI
+        if: always()
+        shell: bash
+        run: |
+          test -f "$GITHUB_WORKSPACE/artifacts/pkg110-abi-compatible" || {
+            echo "::error::Built WLAN ABI does not match PKG110_17.0.0.105(CN01). Download the audit artifact, but do not flash it."
+            exit 1
+          }
