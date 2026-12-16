@@ -1,0 +1,54 @@
+name: VSOCB kallsyms → runtime profile
+
+# Thin remote trigger: the manager at img.brickok.page owns the whole
+# pipeline (boot.img/kernel/kallsyms.txt → 10 link-time addresses → KPROF
+# profile → staged + served through /api/vsocb/payload/resolve).  This
+# workflow only fires the admin endpoint and shows its JSON verdict, so a
+# new OTA build gets its runtime profile without touching the PC.
+#
+# One-time setup: add repo secret VSOCB_ADMIN_KEY = VIVO_BACKUP_ADMIN_KEY
+# (the manager admin key from checkOTAbot/.env.manager).
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Link trực tiếp tới boot.img / kernel / kallsyms.txt (ưu tiên khi điền)"
+        required: false
+        default: ""
+        type: string
+      release:
+        description: "uname -r (dùng kallsyms đã cache trên server, hoặc ghi đè banner khi dùng url)"
+        required: false
+        default: ""
+        type: string
+      stage:
+        description: "Stage profile sau khi derive (true/false)"
+        required: false
+        default: "true"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  derive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Analyze direct dump link (url)
+        if: inputs.url != ''
+        run: |
+          curl -sS --fail-with-body -X POST "https://img.brickok.page/api/vsocb/admin/profiles/analyze" \
+            -H "X-Admin-Key: ${{ secrets.VSOCB_ADMIN_KEY }}" \
+            -F "url=${{ inputs.url }}" \
+            -F "release=${{ inputs.release }}" \
+            -F "stage=${{ inputs.stage }}"
+
+      - name: Derive from cached kallsyms (release only)
+        if: inputs.url == '' && inputs.release != ''
+        run: |
+          curl -sS --fail-with-body -X POST "https://img.brickok.page/api/vsocb/admin/profiles/derive" \
+            -H "X-Admin-Key: ${{ secrets.VSOCB_ADMIN_KEY }}" \
+            -H "Content-Type: application/json" \
+            -d '{"rel": "${{ inputs.release }}", "stage": ${{ inputs.stage == 'true' && 'true' || 'false' }}}'
