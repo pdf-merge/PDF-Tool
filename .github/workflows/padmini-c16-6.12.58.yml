@@ -119,8 +119,8 @@ jobs:
           export KLEAF_MAKE_JOBS="$JOBS"
           ./tools/bazel --output_user_root="$ROOT/bazel-cache" run \
             --jobs="$JOBS" --make_jobs="$JOBS" --local_ram_resources=$((JOBS * 3072)) \
-            --//soc-repo:skip_abi=true \
             --config=stamp \
+            --define=CONFIG_WONDER_SUPPORT=y \
             //vendor/qcom/opensource/wlan/qcacld-3.0:canoe_gki_wcn7750_modules_dist \
             -- --dist_dir="$OUT"
           ls -lh "$OUT"
