@@ -1,0 +1,164 @@
+name: Ace 5 SM8650 Wonder (6.1.157)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/ace5-wonder-6.1.157.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ace5-wonder-6.1.157-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      OPAIRSHARE_SM8650_BUILD_ROOT: /mnt/opairshare-sm8650
+      OPAIRSHARE_SM8650_SOURCE_BRANCH: oneplus/sm8650_b_16.0.0_ace_5
+      WLAN_JOBS: 4
+      TARGET_VERMAGIC_REL: 6.1.157-android14-11-o-gc2caebd65330
+
+    steps:
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c # v10
+        with:
+          build-mount-path: /mnt/opairshare-sm8650
+          root-reserve-mb: 512
+          swap-size-mb: 4096
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+
+      - name: Checkout OPAirDrop (private)
+        uses: actions/checkout@v4
+        with:
+          repository: 'proplayer1131/OPAirDrop'
+          token: ${{ secrets.ACTION_TOKEN }}
+          path: OPairDrop
+
+      - name: Checkout Ace5-Airdrop (private, with KIWI/PAS/1q/STA+MON fixes)
+        uses: actions/checkout@v4
+        with:
+          repository: 'proplayer1131/Ace5-Airdrop'
+          token: ${{ secrets.ACTION_TOKEN }}
+          path: Ace5-Airdrop
+
+      - name: Show runner resources
+        run: |
+          df -h
+          free -h
+          nproc
+
+      - name: Sync official OnePlus SM8650 source
+        working-directory: OPairDrop
+        run: bash tools/kernel/sm8650-sync-source.sh
+
+      - name: Apply Ace 5 port scaffold (--wonder)
+        working-directory: Ace5-Airdrop
+        run: bash port/apply.sh "$OPAIRSHARE_SM8650_BUILD_ROOT/opairshare" --force --wonder
+
+      - name: Stage wonder.ko Bazel target
+        shell: bash
+        run: |
+          set -euo pipefail
+          DST="$OPAIRSHARE_SM8650_BUILD_ROOT/opairshare/kernel_platform/opairshare-wonder"
+          rm -rf "$DST"
+          mkdir -p "$DST"
+          cp -a "$GITHUB_WORKSPACE/Ace5-Airdrop/ci/wonder/BUILD.bazel" "$DST/"
+          cp -a "$GITHUB_WORKSPACE/Ace5-Airdrop/ci/wonder/wonder_defconfig" "$DST/"
+          cp -a "$GITHUB_WORKSPACE/OPairDrop/kernel/wonder" "$DST/wonder"
+
+      - name: Build qca_cld3_kiwi_v2.ko (Wonder) and wonder.ko
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$OPAIRSHARE_SM8650_BUILD_ROOT"
+          KP="$ROOT/opairshare/kernel_platform"
+          OUT="$ROOT/dist-ace5-wonder"
+          TOOLS="$ROOT/tools"
+          mkdir -p "$TOOLS/bin" "$OUT"
+          ln -sf "$(command -v python3)" "$TOOLS/bin/python"
+          export PATH="$TOOLS/bin:$PATH"
+          cd "$KP"
+          ln -fs ../vendor vendor
+          [ -e build/msm_kernel_extensions.bzl ] || ln -sf ../msm-kernel/msm_kernel_extensions.bzl build/msm_kernel_extensions.bzl
+          [ -e build/abl_extensions.bzl ] || ln -sf ../bootable/bootloader/edk2/abl_extensions.bzl build/abl_extensions.bzl
+          [ -e .bazelrc ] || printf '%s\n' 'startup --host_jvm_args=-Xmx3g' > .bazelrc
+          JOBS="$WLAN_JOBS"
+          export KLEAF_MAKE_JOBS="$JOBS"
+          ./tools/bazel --output_user_root="$ROOT/opairshare/bazel-cache" run \
+            --jobs="$JOBS" --make_jobs="$JOBS" --local_ram_resources=$((JOBS * 3072)) \
+            --//msm-kernel:skip_abi=true --//msm-kernel:skip_abl=true \
+            --config=stamp --user_kmi_symbol_lists=//msm-kernel:android/abi_gki_aarch64_qcom \
+            //vendor/qcom/opensource/wlan/qcacld-3.0:pineapple_gki_kiwi-v2_modules_dist \
+            -- --dist_dir="$OUT"
+          ./tools/bazel --output_user_root="$ROOT/opairshare/bazel-cache" run \
+            --jobs="$JOBS" --make_jobs="$JOBS" --local_ram_resources=$((JOBS * 3072)) \
+            --//msm-kernel:skip_abi=true --//msm-kernel:skip_abl=true \
+            --config=stamp --user_kmi_symbol_lists=//msm-kernel:android/abi_gki_aarch64_qcom \
+            //opairshare-wonder:wonder_dist \
+            -- --dist_dir="$OUT"
+          ls -lh "$OUT"
+
+      - name: Strip, patch vermagic to 6.1.157, and record metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$OPAIRSHARE_SM8650_BUILD_ROOT"
+          OUT="$ROOT/dist-ace5-wonder"
+          ART="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$ART"
+          STRIP=$(find "$ROOT/opairshare/kernel_platform/prebuilts/clang/host/linux-x86" -type f -path '*/bin/llvm-strip' | head -1)
+          OBJCOPY=$(find "$ROOT/opairshare/kernel_platform/prebuilts/clang/host/linux-x86" -type f -path '*/bin/llvm-objcopy' | head -1)
+          test -x "$STRIP" && test -x "$OBJCOPY"
+          for name in qca_cld3_kiwi_v2.ko wonder.ko; do
+            SRC="$OUT/$name"
+            test -s "$SRC" || { echo "::error::Missing $SRC"; exit 1; }
+            DST="$ART/$name"
+            "$STRIP" --strip-debug -o "$DST.stripped" "$SRC"
+            "$OBJCOPY" --dump-section .modinfo=/tmp/modinfo.bin "$DST.stripped"
+            python3 - /tmp/modinfo.bin /tmp/modinfo.patched.bin "$TARGET_VERMAGIC_REL" <<'PY'
+          import sys
+          src, dst, target = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = open(src, 'rb').read()
+          key = b'vermagic='
+          i = data.find(key)
+          if i < 0: raise SystemExit('no vermagic')
+          j = data.find(b'\0', i)
+          if j < 0: j = len(data)
+          rel, sep, flags = data[i + len(key):j].partition(b' ')
+          new = key + target.encode('ascii') + (b' ' + flags if sep else b'')
+          open(dst, 'wb').write(data[:i] + new + data[j:])
+          print('patched vermagic ->', new.decode('ascii', 'replace'))
+          PY
+            "$OBJCOPY" --update-section .modinfo=/tmp/modinfo.patched.bin "$DST.stripped" "$DST"
+            rm -f "$DST.stripped" /tmp/modinfo.bin /tmp/modinfo.patched.bin
+          done
+          {
+            echo "target_model=PKG110"
+            echo "target_firmware=PKG110_17.0.1.200(CN01)"
+            echo "target_vermagic=$TARGET_VERMAGIC_REL"
+            for name in qca_cld3_kiwi_v2.ko wonder.ko; do
+              echo "=== $name ==="
+              modinfo "$ART/$name" || strings "$ART/$name" | grep -E '^(name|vermagic|depends|srcversion)='
+              BID=$(readelf -n "$ART/$name" | sed -n 's/.*Build ID: *//p' | head -n1)
+              echo "NOTE_${name%.ko}=040000001400000003000000474e5500${BID}"
+            done
+          } | tee "$ART/build-report.txt"
+          (cd "$ART" && sha256sum qca_cld3_kiwi_v2.ko wonder.ko build-report.txt > SHA256SUMS)
+
+      - name: Upload Ace 5 6.1.157 Wonder artifact
+        if: always() && hashFiles('artifacts/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ace5-wonder-6.1.157-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
