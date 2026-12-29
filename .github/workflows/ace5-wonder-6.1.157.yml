@@ -1,5 +1,5 @@
 name: Ace 5 SM8650 Wonder (6.1.157)
-# Rebuild for port/ace5-sm8650: guard NO_RX_PKT_HDR_TLV (272 vs 400) in dp_mon_filter.c + allow_concurrent=1 in control.sh
+# Rebuild for port/ace5-sm8650 5d25ce8: Build #7 with lim_passthrough_deinit_session teardown callback fix
 
 on:
   workflow_dispatch:
