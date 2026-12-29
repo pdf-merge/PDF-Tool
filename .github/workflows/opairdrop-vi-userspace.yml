@@ -1,3 +1,4 @@
+# Trigger rebuild after updating Vietnamese assertions in oshare/tests.
 name: OPAirDrop Vietnamese WebUI & OShare APK
 
 on:
