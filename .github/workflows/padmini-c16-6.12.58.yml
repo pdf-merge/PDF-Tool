@@ -54,6 +54,14 @@ jobs:
           curl --fail --location --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o "$ROOT/tools/bin/repo"
           chmod +x "$ROOT/tools/bin/repo"
           cd "$ROOT/src"
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/skip-unused.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remove-project name="kernel_platform/prebuilts/asuite"/>
+            <remove-project name="kernel_platform/tools/tradefederation/prebuilts"/>
+          </manifest>
+          EOF
           repo init -u https://github.com/OnePlusOSS/kernel_manifest \
             -b oneplus/sm8845 -m oneplus_15r.xml --depth=1 \
             --partial-clone --clone-filter=blob:limit=1m
