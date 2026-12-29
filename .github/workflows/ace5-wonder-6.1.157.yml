@@ -1,5 +1,5 @@
 name: Ace 5 SM8650 Wonder (6.1.157)
-# Rebuild for port/ace5-sm8650 078d17f: TARGET_TYPE_MANGO + coex fail logs + wondertap cleanup leak fix + passthru_aux_monitor 0644
+# Rebuild for port/ace5-sm8650: guard NO_RX_PKT_HDR_TLV (272 vs 400) in dp_mon_filter.c + allow_concurrent=1 in control.sh
 
 on:
   workflow_dispatch:
