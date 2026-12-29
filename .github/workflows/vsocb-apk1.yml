@@ -1,4 +1,5 @@
 name: Build VSOCB APK
+# Trigger rebuild for BRICK b1c041e (tok restore + service reconnect fixes)
 
 on:
   push:
