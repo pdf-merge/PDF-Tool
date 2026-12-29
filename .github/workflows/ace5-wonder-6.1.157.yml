@@ -1,4 +1,5 @@
 name: Ace 5 SM8650 Wonder (6.1.157)
+# Rebuild for port/ace5-sm8650 567f7c9: passthru_fwtype (default 7=NDI) + passthru_sta_coexist 0644
 
 on:
   workflow_dispatch:
