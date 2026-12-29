@@ -1,6 +1,11 @@
 name: Build VSOCB APK
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/vsocb-apk1.yml'
   workflow_dispatch:
     inputs:
       branch:
@@ -20,11 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Checkout VSOCB (${{ inputs.branch }})
+      - name: Checkout VSOCB (${{ inputs.branch || 'BRICK' }})
         uses: actions/checkout@v5
         with:
           repository: buihien224/VSOCB
-          ref: ${{ inputs.branch }}
+          ref: ${{ inputs.branch || 'BRICK' }}
           token: ${{ secrets.ACTION_TOKEN }}
           path: VSOCB
 
@@ -33,7 +38,7 @@ jobs:
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
           echo "VSOCB_COMMIT=$SHORT_SHA" >> "$GITHUB_ENV"
-          echo "Building branch ${{ inputs.branch }} at commit $SHORT_SHA"
+          echo "Building branch ${{ inputs.branch || 'BRICK' }} at commit $SHORT_SHA"
 
       - name: Ensure integrated framework is present
         working-directory: VSOCB
@@ -163,7 +168,7 @@ jobs:
             fi
           done
           echo "[+] Verified hardened AndroidManifest.xml: zero Accessibility/Installer/Hiding/Shizuku manifest signatures"
-          FINAL_NAME="VSOCB-${VER}-${{ inputs.branch }}-${VSOCB_COMMIT}-r${{ github.run_number }}-release"
+          FINAL_NAME="VSOCB-${VER}-${{ inputs.branch || 'BRICK' }}-${VSOCB_COMMIT}-r${{ github.run_number }}-release"
           echo "VSOCB_VERSION_NAME=$VER" >> "$GITHUB_ENV"
           echo "VSOCB_FINAL_NAME=$FINAL_NAME" >> "$GITHUB_ENV"
           cp "$OUT/VSOCB-raw.apk" "$OUT/${FINAL_NAME}.apk"
