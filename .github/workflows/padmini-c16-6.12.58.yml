@@ -1,0 +1,214 @@
+name: OPD2515 ColorOS 16 WCN7750 (6.12.58)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/padmini-c16-6.12.58.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: padmini-c16-6.12.58-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BUILD_ROOT: /mnt/opd2515-c16
+      WLAN_JOBS: 4
+      TARGET_VERMAGIC_REL: 6.12.58-android16-6-o-gb191ae497114-4k
+
+    steps:
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c # v10
+        with:
+          build-mount-path: /mnt/opd2515-c16
+          root-reserve-mb: 512
+          swap-size-mb: 4096
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+
+      - name: Checkout oppopadmini-airdrop (port/padmini-16.0.10.500)
+        uses: actions/checkout@v4
+        with:
+          repository: 'proplayer1131/oppopadmini-airdrop'
+          ref: 'port/padmini-16.0.10.500'
+          token: ${{ secrets.ACTION_TOKEN }}
+          path: repo
+
+      - name: Sync official OnePlus SM8845 (canoe 6.12) source
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$BUILD_ROOT"
+          mkdir -p "$ROOT/src" "$ROOT/tools/bin"
+          export PATH="$ROOT/tools/bin:$PATH"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1
+          curl --fail --location --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o "$ROOT/tools/bin/repo"
+          chmod +x "$ROOT/tools/bin/repo"
+          cd "$ROOT/src"
+          repo init -u https://github.com/OnePlusOSS/kernel_manifest \
+            -b oneplus/sm8845 -m oneplus_15r.xml --depth=1 \
+            --partial-clone --clone-filter=blob:limit=1m
+          repo sync -n -c --no-tags -j4 --fail-fast
+          repo sync -l -j4 --fail-fast
+          echo "SM8845_SYNC_OK"
+
+      - name: Overlay OPAirDrop padmini driver fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$BUILD_ROOT/src"
+          REPO="$GITHUB_WORKSPACE/repo"
+          python3 - "$SRC" "$REPO" <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+          src, repo = Path(sys.argv[1]), Path(sys.argv[2])
+          smap = json.loads((repo / 'kernel/source-map.json').read_text())
+          copied = 0
+          for rel, row in smap.items():
+              kpath = row.get('kernel_path', '')
+              if not kpath:
+                  continue
+              sp = repo / rel
+              dp = src / kpath
+              if sp.is_file():
+                  dp.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(sp, dp)
+                  copied += 1
+          print(f'Overlaid {copied} driver files from kernel/source-map.json')
+          PY
+          DEFCONFIG="$SRC/vendor/qcom/opensource/wlan/qcacld-3.0/configs/canoe_gki_wcn7750_defconfig"
+          test -s "$DEFCONFIG"
+          sed -i '/^CONFIG_DRIVER_PASSTHRU_MODE=/d; /^CONFIG_WONDER_SUPPORT=/d; /^# CONFIG_WONDER_SUPPORT is not set/d' "$DEFCONFIG"
+          printf '\nCONFIG_DRIVER_PASSTHRU_MODE=y\nCONFIG_WONDER_SUPPORT=y\n' >> "$DEFCONFIG"
+          tail -n 6 "$DEFCONFIG"
+
+      - name: Build qca_cld3_wcn7750.ko (canoe_gki_wcn7750_modules_dist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$BUILD_ROOT"
+          KP="$ROOT/src/kernel_platform"
+          OUT="$ROOT/dist-padmini-c16"
+          mkdir -p "$ROOT/tools/bin" "$OUT"
+          ln -sf "$(command -v python3)" "$ROOT/tools/bin/python"
+          export PATH="$ROOT/tools/bin:$PATH"
+          cd "$KP"
+          ln -fs ../vendor vendor
+          if [ -f soc-repo/msm_kernel_extensions.bzl ] && [ ! -e build/msm_kernel_extensions.bzl ]; then
+            ln -sf ../soc-repo/msm_kernel_extensions.bzl build/msm_kernel_extensions.bzl
+          fi
+          [ -e .bazelrc ] || printf '%s\n' 'startup --host_jvm_args=-Xmx3g' > .bazelrc
+          JOBS="$WLAN_JOBS"
+          export KLEAF_MAKE_JOBS="$JOBS"
+          ./tools/bazel --output_user_root="$ROOT/bazel-cache" run \
+            --jobs="$JOBS" --make_jobs="$JOBS" --local_ram_resources=$((JOBS * 3072)) \
+            --//soc-repo:skip_abi=true \
+            --config=stamp \
+            //vendor/qcom/opensource/wlan/qcacld-3.0:canoe_gki_wcn7750_modules_dist \
+            -- --dist_dir="$OUT"
+          ls -lh "$OUT"
+
+      - name: Copy raw modules immediately (safety backup)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$BUILD_ROOT/dist-padmini-c16"
+          ART="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$ART/raw"
+          cp -a "$OUT"/*.ko "$ART/raw/"
+          ls -lh "$ART/raw/"
+
+      - name: Strip, patch vermagic to 6.12.58, verify CRCs, and record metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$BUILD_ROOT"
+          OUT="$ROOT/dist-padmini-c16"
+          ART="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$ART"
+          find_llvm() {
+            local name="$1" found=""
+            found=$(command -v "$name" 2>/dev/null || true)
+            if [ -z "$found" ]; then
+              for cand in /usr/lib/llvm-*/bin/"$name"; do
+                if [ -x "$cand" ]; then found="$cand"; break; fi
+              done
+            fi
+            if [ -z "$found" ]; then
+              found=$(find "$ROOT/src/kernel_platform/prebuilts/clang/host/linux-x86" \( -type f -o -type l \) -name "$name" -print -quit 2>/dev/null || true)
+            fi
+            printf '%s\n' "$found"
+          }
+          STRIP=$(find_llvm llvm-strip)
+          OBJCOPY=$(find_llvm llvm-objcopy)
+          READELF=$(find_llvm llvm-readelf)
+          [ -z "$READELF" ] && READELF=$(command -v readelf 2>/dev/null || true)
+          test -n "$STRIP" && test -x "$STRIP"
+          test -n "$OBJCOPY" && test -x "$OBJCOPY"
+          SRC="$OUT/qca_cld3_wcn7750.ko"
+          DST="$ART/qca_cld3_wcn7750.ko"
+          test -s "$SRC"
+          "$STRIP" --strip-debug -o "$DST.stripped" "$SRC"
+          "$OBJCOPY" --dump-section .modinfo=/tmp/modinfo.bin "$DST.stripped"
+          python3 -c "import sys; d=open(sys.argv[1],'rb').read(); k=b'vermagic='; i=d.find(k); assert i>=0; j=d.find(b'\0',i); j=len(d) if j<0 else j; _,sep,fl=d[i+len(k):j].partition(b' '); n=k+sys.argv[3].encode()+(b' '+fl if sep else b''); open(sys.argv[2],'wb').write(d[:i]+n+d[j:]); print('patched ->', n.decode('ascii','replace'))" /tmp/modinfo.bin /tmp/modinfo.patched.bin "$TARGET_VERMAGIC_REL"
+          "$OBJCOPY" --update-section .modinfo=/tmp/modinfo.patched.bin "$DST.stripped" "$DST"
+          rm -f "$DST.stripped" /tmp/modinfo.bin /tmp/modinfo.patched.bin
+          python3 -c "
+          import struct, sys
+          from pathlib import Path
+          data = Path(sys.argv[1]).read_bytes()
+          e_shoff = struct.unpack_from('<Q', data, 40)[0]
+          e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', data, 58)
+          so, ss = struct.unpack_from('<QQ', data, e_shoff + e_shstrndx * e_shentsize + 24)
+          shstr = data[so:so+ss]
+          built = {}
+          for i in range(e_shnum):
+              off = e_shoff + i * e_shentsize
+              no = struct.unpack_from('<I', data, off)[0]
+              if shstr[no:shstr.index(b'\0', no)] == b'__versions':
+                  vo, vs = struct.unpack_from('<QQ', data, off + 24)
+                  d = data[vo:vo+vs]
+                  for j in range(0, len(d), 64):
+                      nm = d[j+8:j+64].split(b'\0')[0].decode('ascii','replace')
+                      if nm: built[nm] = struct.unpack('<Q', d[j:j+8])[0] & 0xffffffff
+          dev = {}
+          for line in Path(sys.argv[2]).read_text().splitlines():
+              p = line.split('\t')
+              if len(p) >= 2: dev[p[1]] = int(p[0], 16)
+          mis = [(k, hex(built[k]), hex(dev[k])) for k in built if k in dev and dev[k] != built[k]]
+          miss = sorted(k for k in built if k not in dev)
+          print(f'__versions={len(built)} CRC_mismatch={len(mis)} missing_in_stock={len(miss)}')
+          print('cfg80211_inform_bss_frame_data built=', hex(built.get('cfg80211_inform_bss_frame_data',0)), 'stock=', hex(dev.get('cfg80211_inform_bss_frame_data',0)))
+          print('module_layout built=', hex(built.get('module_layout',0)), 'stock=', hex(dev.get('module_layout',0)))
+          if mis: print('MISMATCHES:', mis[:20])
+          if miss: print('MISSING:', miss[:20])
+          " "$DST" "$GITHUB_WORKSPACE/repo/tools/padmini-c16/opd16_symvers.txt" | tee "$ART/crc-report.txt"
+          {
+            echo "target_model=OPD2515"
+            echo "target_firmware=OPD2515_16.0.10.500(CN01)"
+            echo "target_vermagic=$TARGET_VERMAGIC_REL"
+            modinfo "$DST" 2>/dev/null || strings "$DST" | grep -E '^(name|vermagic|depends|srcversion)=' || true
+            if [ -n "$READELF" ]; then
+              BID=$("$READELF" -n "$DST" | sed -n 's/.*Build ID: *//p' | head -n1 || true)
+              echo "NOTE_qca_cld3_wcn7750=040000001400000003000000474e5500${BID}"
+            fi
+          } | tee "$ART/build-report.txt"
+          (cd "$ART" && sha256sum qca_cld3_wcn7750.ko crc-report.txt build-report.txt > SHA256SUMS)
+
+      - name: Upload OPD2515 6.12.58 artifact
+        if: always() && hashFiles('artifacts/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: padmini-c16-6.12.58-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
