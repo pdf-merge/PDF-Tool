@@ -36,19 +36,13 @@ jobs:
           remove-android: "true"
           remove-haskell: "true"
 
-      - name: Checkout OPAirDrop (private)
+      - name: Checkout oppopadmini-airdrop (port/ace5-sm8650)
         uses: actions/checkout@v4
         with:
-          repository: 'proplayer1131/OPAirDrop'
+          repository: 'proplayer1131/oppopadmini-airdrop'
+          ref: 'port/ace5-sm8650'
           token: ${{ secrets.ACTION_TOKEN }}
-          path: OPairDrop
-
-      - name: Checkout Ace5-Airdrop (private, with KIWI/PAS/1q/STA+MON fixes)
-        uses: actions/checkout@v4
-        with:
-          repository: 'proplayer1131/Ace5-Airdrop'
-          token: ${{ secrets.ACTION_TOKEN }}
-          path: Ace5-Airdrop
+          path: repo
 
       - name: Show runner resources
         run: |
@@ -57,12 +51,12 @@ jobs:
           nproc
 
       - name: Sync official OnePlus SM8650 source
-        working-directory: OPairDrop
-        run: bash tools/kernel/sm8650-sync-source.sh
+        working-directory: repo
+        run: bash tools/ace5/sm8650-sync-source.sh
 
       - name: Apply Ace 5 port scaffold (--wonder)
-        working-directory: Ace5-Airdrop
-        run: bash port/apply.sh "$OPAIRSHARE_SM8650_BUILD_ROOT/opairshare" --force --wonder
+        working-directory: repo
+        run: bash kernel/ace5-port/apply.sh "$OPAIRSHARE_SM8650_BUILD_ROOT/opairshare" --force --wonder
 
       - name: Stage wonder.ko Bazel target
         shell: bash
@@ -71,9 +65,9 @@ jobs:
           DST="$OPAIRSHARE_SM8650_BUILD_ROOT/opairshare/kernel_platform/opairshare-wonder"
           rm -rf "$DST"
           mkdir -p "$DST"
-          cp -a "$GITHUB_WORKSPACE/Ace5-Airdrop/ci/wonder/BUILD.bazel" "$DST/"
-          cp -a "$GITHUB_WORKSPACE/Ace5-Airdrop/ci/wonder/wonder_defconfig" "$DST/"
-          cp -a "$GITHUB_WORKSPACE/OPairDrop/kernel/wonder" "$DST/wonder"
+          cp -a "$GITHUB_WORKSPACE/repo/kernel/ace5-port/wonder-bazel/BUILD.bazel" "$DST/"
+          cp -a "$GITHUB_WORKSPACE/repo/kernel/ace5-port/wonder-bazel/wonder_defconfig" "$DST/"
+          cp -a "$GITHUB_WORKSPACE/repo/kernel/wonder" "$DST/wonder"
 
       - name: Build qca_cld3_kiwi_v2.ko (Wonder) and wonder.ko
         shell: bash
