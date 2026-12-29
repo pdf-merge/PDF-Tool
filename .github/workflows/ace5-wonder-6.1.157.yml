@@ -101,6 +101,16 @@ jobs:
             -- --dist_dir="$OUT"
           ls -lh "$OUT"
 
+      - name: Copy raw modules immediately (safety backup)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$OPAIRSHARE_SM8650_BUILD_ROOT/dist-ace5-wonder"
+          ART="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$ART/raw"
+          cp -a "$OUT/qca_cld3_kiwi_v2.ko" "$OUT/wonder.ko" "$ART/raw/"
+          ls -lh "$ART/raw/"
+
       - name: Strip, patch vermagic to 6.1.157, and record metadata
         shell: bash
         run: |
@@ -109,29 +119,35 @@ jobs:
           OUT="$ROOT/dist-ace5-wonder"
           ART="$GITHUB_WORKSPACE/artifacts"
           mkdir -p "$ART"
-          STRIP=$(find "$ROOT/opairshare/kernel_platform/prebuilts/clang/host/linux-x86" -type f -path '*/bin/llvm-strip' | head -1)
-          OBJCOPY=$(find "$ROOT/opairshare/kernel_platform/prebuilts/clang/host/linux-x86" -type f -path '*/bin/llvm-objcopy' | head -1)
-          test -x "$STRIP" && test -x "$OBJCOPY"
+          find_llvm() {
+            local name="$1" found=""
+            found=$(command -v "$name" 2>/dev/null || true)
+            if [ -z "$found" ]; then
+              for cand in /usr/lib/llvm-*/bin/"$name"; do
+                if [ -x "$cand" ]; then found="$cand"; break; fi
+              done
+            fi
+            if [ -z "$found" ]; then
+              found=$(find "$ROOT/opairshare/kernel_platform/prebuilts/clang/host/linux-x86" \( -type f -o -type l \) -name "$name" -print -quit 2>/dev/null || true)
+            fi
+            printf '%s\n' "$found"
+          }
+          STRIP=$(find_llvm llvm-strip)
+          OBJCOPY=$(find_llvm llvm-objcopy)
+          READELF=$(find_llvm llvm-readelf)
+          [ -z "$READELF" ] && READELF=$(command -v readelf 2>/dev/null || true)
+          echo "STRIP=$STRIP"
+          echo "OBJCOPY=$OBJCOPY"
+          echo "READELF=$READELF"
+          test -n "$STRIP" && test -x "$STRIP"
+          test -n "$OBJCOPY" && test -x "$OBJCOPY"
           for name in qca_cld3_kiwi_v2.ko wonder.ko; do
             SRC="$OUT/$name"
             test -s "$SRC" || { echo "::error::Missing $SRC"; exit 1; }
             DST="$ART/$name"
             "$STRIP" --strip-debug -o "$DST.stripped" "$SRC"
             "$OBJCOPY" --dump-section .modinfo=/tmp/modinfo.bin "$DST.stripped"
-            python3 - /tmp/modinfo.bin /tmp/modinfo.patched.bin "$TARGET_VERMAGIC_REL" <<'PY'
-          import sys
-          src, dst, target = sys.argv[1], sys.argv[2], sys.argv[3]
-          data = open(src, 'rb').read()
-          key = b'vermagic='
-          i = data.find(key)
-          if i < 0: raise SystemExit('no vermagic')
-          j = data.find(b'\0', i)
-          if j < 0: j = len(data)
-          rel, sep, flags = data[i + len(key):j].partition(b' ')
-          new = key + target.encode('ascii') + (b' ' + flags if sep else b'')
-          open(dst, 'wb').write(data[:i] + new + data[j:])
-          print('patched vermagic ->', new.decode('ascii', 'replace'))
-          PY
+            python3 -c "import sys; d=open(sys.argv[1],'rb').read(); k=b'vermagic='; i=d.find(k); assert i>=0; j=d.find(b'\0',i); j=len(d) if j<0 else j; _,sep,fl=d[i+len(k):j].partition(b' '); n=k+sys.argv[3].encode()+(b' '+fl if sep else b''); open(sys.argv[2],'wb').write(d[:i]+n+d[j:]); print('patched ->', n.decode('ascii','replace'))" /tmp/modinfo.bin /tmp/modinfo.patched.bin "$TARGET_VERMAGIC_REL"
             "$OBJCOPY" --update-section .modinfo=/tmp/modinfo.patched.bin "$DST.stripped" "$DST"
             rm -f "$DST.stripped" /tmp/modinfo.bin /tmp/modinfo.patched.bin
           done
@@ -141,15 +157,17 @@ jobs:
             echo "target_vermagic=$TARGET_VERMAGIC_REL"
             for name in qca_cld3_kiwi_v2.ko wonder.ko; do
               echo "=== $name ==="
-              modinfo "$ART/$name" || strings "$ART/$name" | grep -E '^(name|vermagic|depends|srcversion)='
-              BID=$(readelf -n "$ART/$name" | sed -n 's/.*Build ID: *//p' | head -n1)
-              echo "NOTE_${name%.ko}=040000001400000003000000474e5500${BID}"
+              modinfo "$ART/$name" 2>/dev/null || strings "$ART/$name" | grep -E '^(name|vermagic|depends|srcversion)=' || true
+              if [ -n "$READELF" ]; then
+                BID=$("$READELF" -n "$ART/$name" | sed -n 's/.*Build ID: *//p' | head -n1 || true)
+                echo "NOTE_${name%.ko}=040000001400000003000000474e5500${BID}"
+              fi
             done
           } | tee "$ART/build-report.txt"
           (cd "$ART" && sha256sum qca_cld3_kiwi_v2.ko wonder.ko build-report.txt > SHA256SUMS)
 
       - name: Upload Ace 5 6.1.157 Wonder artifact
-        if: always() && hashFiles('artifacts/*') != ''
+        if: always() && hashFiles('artifacts/**') != ''
         uses: actions/upload-artifact@v4
         with:
           name: ace5-wonder-6.1.157-${{ github.run_number }}
