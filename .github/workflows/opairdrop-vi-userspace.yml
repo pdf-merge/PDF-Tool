@@ -1,0 +1,109 @@
+name: OPAirDrop Vietnamese WebUI & OShare APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch of proplayer1131/oppopadmini-airdrop (main or port/ace5-sm8650)'
+        required: false
+        default: 'main'
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/opairdrop-vi-userspace.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opairdrop-vi-userspace-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout oppopadmini-airdrop
+        uses: actions/checkout@v4
+        with:
+          repository: 'proplayer1131/oppopadmini-airdrop'
+          ref: ${{ inputs.branch || 'main' }}
+          token: ${{ secrets.ACTION_TOKEN }}
+          path: repo
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Vietnamese WebUI
+        working-directory: repo/webui
+        run: |
+          npm ci
+          npm run check
+          npm run build
+
+      - name: Run WebUI API tests
+        working-directory: repo
+        run: |
+          node tests/test-api.mjs
+          node tests/test-webui-refresh.mjs
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android SDK Platform 37
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -1)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" || "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0"
+
+      - name: Generate ephemeral CI signing key and build OShareAirDrop.apk
+        working-directory: repo/oshare
+        shell: bash
+        run: |
+          set -euo pipefail
+          KS="/tmp/oshare-ci.jks"
+          rm -f "$KS"
+          keytool -genkeypair -v -keystore "$KS" -storepass "ci-opairdrop-vi" \
+            -alias "oshare" -keypass "ci-opairdrop-vi" -keyalg RSA -keysize 2048 \
+            -validity 3650 -dname "CN=OPAirDrop-VI,O=OPAirDrop,C=VN"
+          export KEYSTORE_PATH="$KS"
+          export KEYSTORE_PASS="ci-opairdrop-vi"
+          export KEY_ALIAS="oshare"
+          export KEY_PASSWORD="ci-opairdrop-vi"
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+          sh tests/run.sh
+
+      - name: Package Vietnamese artifacts (and repack OPD2515 zip if on main)
+        working-directory: repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          ART="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$ART/webui-dist"
+          cp -a webui/dist/. "$ART/webui-dist/"
+          cp -a oshare/app/build/outputs/apk/release/app-release.apk "$ART/OShareAirDrop.apk"
+          if [ -f release/OPAirDrop-KSU-v2.0.10-padmini-OPD2515.zip ]; then
+            python3 tools/package.py --base-zip release/OPAirDrop-KSU-v2.0.10-padmini-OPD2515.zip --out "$ART"
+          fi
+          (cd "$ART" && find . -maxdepth 1 -type f | sort | xargs sha256sum > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Vietnamese WebUI, OShare APK and repacked ZIP
+        if: always() && hashFiles('artifacts/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: opairdrop-vi-userspace-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
