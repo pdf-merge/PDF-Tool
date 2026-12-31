@@ -145,7 +145,8 @@ jobs:
           BADGING="$("$BT/aapt" dump badging "$OUT/VSOCB-raw.apk")"
           PKG_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
           VER="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")"
-          echo "[+] Built APK package='$PKG_NAME' versionName='$VER'"
+          VER_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p")"
+          echo "[+] Built APK package='$PKG_NAME' versionName='$VER' versionCode='$VER_CODE'"
           if [ "$PKG_NAME" != "com.bhlnk.ocb001" ]; then
             echo "ERROR: expected APK package name 'com.bhlnk.ocb001', got '$PKG_NAME'" >&2
             exit 1
@@ -169,7 +170,7 @@ jobs:
             fi
           done
           echo "[+] Verified hardened AndroidManifest.xml: zero Accessibility/Installer/Hiding/Shizuku manifest signatures"
-          FINAL_NAME="VSOCB-${VER}-${{ inputs.branch || 'BRICK' }}-${VSOCB_COMMIT}-r${{ github.run_number }}-release"
+          FINAL_NAME="VSOCB-${VER}-${VER_CODE:-${VSOCB_APP_VERSION_CODE:-${{ github.run_number }}}}"
           echo "VSOCB_VERSION_NAME=$VER" >> "$GITHUB_ENV"
           echo "VSOCB_FINAL_NAME=$FINAL_NAME" >> "$GITHUB_ENV"
           cp "$OUT/VSOCB-raw.apk" "$OUT/${FINAL_NAME}.apk"
