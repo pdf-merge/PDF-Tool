@@ -170,7 +170,11 @@ jobs:
             fi
           done
           echo "[+] Verified hardened AndroidManifest.xml: zero Accessibility/Installer/Hiding/Shizuku manifest signatures"
-          FINAL_NAME="VSOCB-${VER}-${VER_CODE:-${VSOCB_APP_VERSION_CODE:-${{ github.run_number }}}}"
+          DISPLAY_CODE="${VER_CODE:-${VSOCB_APP_VERSION_CODE:-${{ github.run_number }}}}"
+          if [[ "$VER" == "5.0" && "$DISPLAY_CODE" =~ ^[0-9]+$ ]] && (( 10#$DISPLAY_CODE > 5186 )); then
+            printf -v DISPLAY_CODE '%03d' "$((10#$DISPLAY_CODE - 5186))"
+          fi
+          FINAL_NAME="VSOCB-${VER}-${DISPLAY_CODE}"
           echo "VSOCB_VERSION_NAME=$VER" >> "$GITHUB_ENV"
           echo "VSOCB_FINAL_NAME=$FINAL_NAME" >> "$GITHUB_ENV"
           cp "$OUT/VSOCB-raw.apk" "$OUT/${FINAL_NAME}.apk"
